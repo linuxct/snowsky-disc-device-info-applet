@@ -1,4 +1,7 @@
-# Device Info
+<p align="center">
+  <img src="icon.png" alt="Device Info icon" width="64" height="64">
+</p>
+<h1 align="center">Device Info</h1>
 
 Read-only diagnostics for SNOWSKY DISC firmware 2.73. Built with the [unofficial SDK](https://github.com/linuxct/snowsky-disc-sdk).
 
