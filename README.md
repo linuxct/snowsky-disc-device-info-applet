@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="icon.png" alt="Device Info icon" width="64" height="64">
+  <img src="icon.png" alt="Device Info icon" width="128" height="128">
 </p>
 <h1 align="center">Device Info</h1>
 
