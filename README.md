@@ -27,3 +27,7 @@ Missing readings show `--`. CPU load needs a second sample. RAM usage excludes m
 On Linux, put the [Ingenic MIPS toolchain](https://github.com/ballaswag/k1-discovery/releases/download/1.0.0/mips-gcc720-glibc229.tar.gz) on `PATH` and run `make -j4`. Requires Make, Bash, curl, sha256sum and zip. The build downloads and checks the SDK files and firmware libraries. Only the executable, manifest and icon go into `disc-device-info.zip`.
 
 GitHub Actions builds on pushes to `main` and pull requests. A `vX.Y.Z` tag publishes the ZIP and SHA-256 checksum.
+
+## License
+
+Device Info is licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE).
