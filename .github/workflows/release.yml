@@ -17,6 +17,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install LVGL build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake python3-venv qemu-user-static
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install fonttools==4.69.1
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: Install Ingenic MIPS toolchain
         working-directory: ${{ runner.temp }}
         run: |
@@ -29,7 +36,7 @@ jobs:
         run: |
           make -j4
           unzip -t disc-device-info.zip
-          diff -u <(printf '%s\n' disc-device-info/{app.json,disc-device-info,icon.png}) <(unzip -Z1 disc-device-info.zip | LC_ALL=C sort)
+          diff -u <(printf '%s\n' disc-device-info/{app.json,disc-device-info,icon.png,licenses/{FTL.TXT,LICENSE,LVGL.txt,OFL.txt,lv_drivers.txt}}) <(unzip -Z1 disc-device-info.zip | LC_ALL=C sort)
           unzip -q disc-device-info.zip -d "$RUNNER_TEMP/package"
           cd "$RUNNER_TEMP/package/disc-device-info"
           jq -e '.name == "Device Info" and .schema_version == 1 and .executable == "disc-device-info" and .icon == "icon.png"' app.json
@@ -38,6 +45,12 @@ jobs:
           readelf -h disc-device-info | grep -F 'nan2008, o32, mips32r2'
           readelf -l disc-device-info | grep -F '/lib/ld-linux-mipsn8.so.1'
           cd "$GITHUB_WORKSPACE"
+          for page in '' 1 2 3 4 5 6; do
+            qemu-mipsel-static -cpu P5600 -L "$(mips-linux-gnu-gcc -print-sysroot)" \
+              -E LD_LIBRARY_PATH="$PWD/.build" "$RUNNER_TEMP/package/disc-device-info/disc-device-info" \
+              --preview $page > "$RUNNER_TEMP/frame.ppm"
+            test "$(stat -c %s "$RUNNER_TEMP/frame.ppm")" -eq 388815
+          done
           sha256sum disc-device-info.zip > disc-device-info.zip.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -65,5 +78,5 @@ jobs:
           sha256sum -c disc-device-info.zip.sha256
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Device Info $TAG" --generate-notes \
-            --notes 'Extract disc-device-info.zip onto the microSD card. Open disc-device-info on the DISC to install. Use Volume +/- for pages and Play to exit.' \
+            --notes 'Extract disc-device-info.zip onto the microSD card. Open disc-device-info on the DISC to install. Use Volume +/- to navigate and Play to select or go back.' \
             disc-device-info.zip disc-device-info.zip.sha256

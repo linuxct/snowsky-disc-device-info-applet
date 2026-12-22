@@ -1,39 +1,88 @@
-#include <errno.h>
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Use the installer's embedded Nunito faces and the SDCR row primitives
+ * for live readings as well as the standard menu. */
+#include "panel.c"
 #include <fcntl.h>
 #include <mntent.h>
-#include <poll.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <string.h>
 #include <sys/statvfs.h>
 #include <sys/utsname.h>
-#include <time.h>
-#include <unistd.h>
 #include "disc_hw.h"
-#include "display.h"
 
 #define BATTERY "/sys/class/power_supply/cw221X-bat/"
-#define CARD "/tmp/sdcard"
 #define USERDATA "/usr/data"
 
-enum { INK = 0xf3f7fa, MUTED = 0x9fb8d0, BLUE = 0x79bcff, DIM = 0x3c546c, WARN = 0xffc674 };
-enum page { POWER, STORAGE, CARD_ID, INTERNAL, MEMORY, SYSTEM, PAGES };
-static const char *const titles[PAGES] = {
-    "Battery", "SD card", "Card ID", "User data", "Memory", "System"
-};
-
-static void headline(const char *text, const char *caption) {
-    int n = strlen(text);
-    int scale = n <= 6 ? 7 : n <= 8 ? 6 : 4;
-    screen_text(180, 122 - 7 * scale / 2, scale, INK, text);
-    screen_text(180, 157, 2, BLUE, caption);
+/* Recovery sets its own brightness. A MainOS applet must not change the
+ * very reading it is displaying. Keep the fallback button GPIOs only. */
+int __real_gpio_write(const char *, const char *);
+int __wrap_gpio_write(const char *path, const char *value) {
+    return strncmp(path, "/sys/class/gpio/", 16) ? -1 : __real_gpio_write(path, value);
 }
 
-static void row(int index, const char *label, const char *value) {
-    int y = 191 + index * 27;
-    if (!value[0]) value = "--";
-    screen_text(56 + 6 * strlen(label), y, 2, MUTED, label);
-    screen_text(304 - 6 * strlen(value), y, 2, INK, value);
+enum section { POWER, STORAGE, CARD_ID, INTERNAL, MEMORY, SYSTEM, EXIT };
+static const struct page home = {
+    .title = "Device Info", .count = EXIT + 1, .icon_column = 1,
+    .row = {"Battery", "SD card", "Card ID", "User data", "Memory", "System", "Exit"},
+    .icon = {NO_ICON, SD_CARD_ICON, LOG_ICON, NO_ICON, NO_ICON, INFO_ICON, BACK_ICON}
+};
+
+/* Draw only the symbols SDCR doesn't have. Use the actual row geometry
+ * and focus style so icons follow volume, touch and preview selection. */
+static void diagnostic_icons(lv_event_t *event) {
+    lv_obj_t *screen = lv_event_get_target(event);
+    lv_draw_ctx_t *ctx = lv_event_get_draw_ctx(event);
+    lv_draw_line_dsc_t pen;
+    lv_draw_line_dsc_init(&pen);
+    pen.width = 2;
+    pen.round_start = pen.round_end = 1;
+    for (unsigned i = 0; i < lv_obj_get_child_cnt(screen); ++i) {
+        lv_obj_t *item = lv_obj_get_child(screen, i);
+        if (!lv_obj_check_type(item, &lv_obj_class) || !lv_obj_has_flag(item, LV_OBJ_FLAG_CLICKABLE)) continue;
+        int section = (intptr_t)lv_obj_get_event_user_data(item, select_row);
+        if (section == EXIT) break;
+        if (section != POWER && section != INTERNAL && section != MEMORY) continue;
+        lv_area_t b;
+        lv_obj_get_coords(item, &b);
+        int x = b.x1 + 23, y = (b.y1 + b.y2) / 2;
+        pen.color = lv_color_hex(lv_obj_get_style_border_width(item, 0) ? AMBER : MUTED);
+        lv_draw_rect_dsc_t outline;
+        lv_draw_rect_dsc_init(&outline);
+        outline.bg_opa = LV_OPA_TRANSP;
+        outline.border_width = 2;
+        outline.border_color = pen.color;
+        outline.radius = 3;
+#define LINE(a,b,c,d) lv_draw_line(ctx, &pen, &(lv_point_t){x+(a), y+(b)}, &(lv_point_t){x+(c), y+(d)})
+        if (section == POWER) {
+            lv_draw_rect(ctx, &outline, &(lv_area_t){x-10, y-6, x+7, y+5});
+            LINE(9,-2,9,1);
+            for (int j = -6; j <= 0; j += 3) LINE(j,-2,j,1);
+        } else if (section == INTERNAL) {
+            lv_draw_rect(ctx, &outline, &(lv_area_t){x-9, y-8, x+8, y+7});
+            LINE(-8,0,7,0);
+            LINE(3,3,4,3);
+        } else {
+            lv_draw_rect(ctx, &outline, &(lv_area_t){x-7, y-7, x+6, y+6});
+            lv_draw_rect(ctx, &outline, &(lv_area_t){x-3, y-3, x+2, y+2});
+            for (int j = -4; j <= 4; j += 4) {
+                LINE(j,-9,j,-7); LINE(j,6,j,8);
+                LINE(-9,j,-7,j); LINE(6,j,8,j);
+            }
+        }
+#undef LINE
+    }
+}
+
+static struct {
+    char value[24], caption[40], reading[3][32];
+    int percent;
+} sample;
+
+static void headline(const char *text, const char *caption) {
+    snprintf(sample.value, sizeof sample.value, "%s", text);
+    snprintf(sample.caption, sizeof sample.caption, "%s", caption);
+}
+
+static void row(int index, const char *value) {
+    snprintf(sample.reading[index], sizeof sample.reading[index], "%s", value);
 }
 
 static int line(const char *path, char *out, int size) {
@@ -51,21 +100,23 @@ static void battery(void) {
     char buf[32], percent[12] = "--", status[24];
     int n, uv, temp;
     unsigned light;
-    if (line(BATTERY "capacity", buf, sizeof buf) && sscanf(buf, "%d", &n) == 1 && n >= 0 && n <= 100)
+    if (line(BATTERY "capacity", buf, sizeof buf) && sscanf(buf, "%d", &n) == 1 && n >= 0 && n <= 100) {
+        sample.percent = n;
         snprintf(percent, sizeof percent, "%d%%", n);
+    }
     line(BATTERY "status", status, sizeof status);
     headline(percent, !status[0] || !strcmp(status, "Unknown") ? "Charge level" : status);
     buf[0] = 0;
     if (!disc_hw_battery_voltage_uv(&uv) && uv > 0 && uv < 10000000)
         snprintf(buf, sizeof buf, "%.3f V", uv / 1000000.0);
-    row(0, "Voltage", buf);
+    row(0, buf);
     buf[0] = 0;
     if (!disc_hw_battery_temperature_decic(&temp) && temp >= -999 && temp <= 999)
-        snprintf(buf, sizeof buf, "%.1f C", temp / 10.0);
-    row(1, "Temperature", buf);
+        snprintf(buf, sizeof buf, "%.1f °C", temp / 10.0);
+    row(1, buf);
     buf[0] = 0;
     if (!disc_hw_backlight_get(&light) && light <= 100) snprintf(buf, sizeof buf, "%u%%", light);
-    row(2, "Brightness", buf);
+    row(2, buf);
 }
 
 /* A bare mountpoint reports the parent filesystem's space. Only sample an
@@ -95,13 +146,13 @@ static int volume_at(const char *path, struct volume *v) {
            v->fs.f_bavail <= v->fs.f_bfree;
 }
 
-static void space_row(int index, const char *label, double bytes) {
+static void space_row(int index, double bytes) {
     static const char *const units[] = { "B", "KiB", "MiB", "GiB", "TiB" };
     int unit = 0;
     while (bytes >= 1024 && unit < 4) { ++unit; bytes /= 1024; }
     char text[24];
     snprintf(text, sizeof text, unit == 0 ? "%.0f %s" : "%.2f %s", bytes, units[unit]);
-    row(index, label, text);
+    row(index, text);
 }
 
 static void storage(const char *path) {
@@ -111,12 +162,14 @@ static void storage(const char *path) {
     double block = s->f_frsize ? s->f_frsize : s->f_bsize;
     uint64_t used = s->f_blocks - s->f_bfree;
     char value[16], detail[32];
-    snprintf(value, sizeof value, "%.1f%%", 100.0 * used / s->f_blocks);
-    snprintf(detail, sizeof detail, "Used   %.12s   %s", v.type, s->f_flag & ST_RDONLY ? "RO" : "RW");
+    double percent = 100.0 * used / s->f_blocks;
+    sample.percent = percent + 0.5;
+    snprintf(value, sizeof value, "%.1f%%", percent);
+    snprintf(detail, sizeof detail, "Used · %.12s · %s", v.type, s->f_flag & ST_RDONLY ? "RO" : "RW");
     headline(value, detail);
-    space_row(0, "Available", block * s->f_bavail);
-    space_row(1, "Used", block * used);
-    space_row(2, "Total", block * s->f_blocks);
+    space_row(0, block * s->f_bavail);
+    space_row(1, block * used);
+    space_row(2, block * s->f_blocks);
 }
 
 static void card_id(void) {
@@ -133,13 +186,10 @@ static void card_id(void) {
         snprintf(path, sizeof path, "/sys/block/mmcblk%u/device/%s", slot, attrs[i]);
         line(path, text[i], sizeof text[i]);
     }
-    /* The SDK font does not contain a slash. MMC exposes dates as MM/YYYY. */
-    char *slash = strchr(text[1], '/');
-    if (slash) *slash = '-';
+    /* Card-supplied product bytes are not guaranteed to be UTF-8. */
+    for (char *s = text[0]; *s; ++s) if (*s < ' ' || *s > '~') *s = '?';
     headline(text[0][0] ? text[0] : "--", "Product code");
-    row(0, "Made", text[1]);
-    row(1, "Maker ID", text[2]);
-    row(2, "OEM ID", text[3]);
+    for (int i = 0; i < 3; ++i) row(i, text[i + 1]);
 }
 
 struct ticks { uint64_t total, idle; };
@@ -171,13 +221,15 @@ static void memory(void) {
     }
     char used[16] = "--", busy[16] = "--";
     if (total && available <= total) {
-        snprintf(used, sizeof used, "%.1f%%", 100.0 * (total - available) / total);
-        space_row(0, "Available", 1024.0 * available);
-        space_row(1, "Total", 1024.0 * total);
+        double percent = 100.0 * (total - available) / total;
+        sample.percent = percent + 0.5;
+        snprintf(used, sizeof used, "%.1f%%", percent);
+        space_row(0, 1024.0 * available);
+        space_row(1, 1024.0 * total);
     }
     headline(used, "RAM in use");
     cpu_usage(busy, sizeof busy);
-    row(2, "CPU busy", busy);
+    row(2, busy);
 }
 
 static void system_info(void) {
@@ -199,78 +251,170 @@ static void system_info(void) {
         }
         fclose(f);
     }
-    row(0, "Firmware", fw);
-    row(1, "Recovery", recovery);
+    row(0, fw);
+    row(1, recovery);
     struct utsname u;
-    if (!uname(&u)) u.release[12] = 0;
-    else u.release[0] = 0;
-    row(2, "Kernel", u.release);
+    if (!uname(&u)) {
+        u.release[20] = 0;
+        row(2, u.release);
+    }
 }
 
-static int render(enum page page, int preview) {
-    screen_clear();
-    for (int i = 0; i < PAGES; ++i)
-        screen_text(130 + i*20, 25, 3, i == (int)page ? BLUE : DIM, "-");
-    screen_text(180, 57, 3, BLUE, titles[page]);
-    switch (page) {
+static const char *const fields[][3] = {
+    [POWER] = {"Voltage", "Temperature", "Brightness"},
+    [STORAGE] = {"Available", "Used", "Total"},
+    [CARD_ID] = {"Made", "Maker ID", "OEM ID"},
+    [MEMORY] = {"Available", "Total", "CPU busy"},
+    [SYSTEM] = {"Firmware", "Recovery", "Kernel"}
+};
+
+static lv_ft_info_t large;
+static lv_obj_t *primary, *subtitle, *meter, *values[3];
+
+static void detail(enum section section) {
+    clear();
+    label(45, 208, TITLE, GREEN, home.row[section]);
+    primary = text_box(94, 263, TITLE, WHITE, "", 1, 0);
+    subtitle = label(128, 284, BODY, MUTED, "");
+    lv_obj_t *track = box(151, 240, section == SYSTEM || section == CARD_ID ? 1 : 5);
+    lv_obj_set_style_bg_opa(track, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(track, lv_color_hex(0x283345), 0);
+    lv_obj_set_style_radius(track, 3, 0);
+    meter = box(151, 1, 5);
+    lv_obj_set_style_bg_opa(meter, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(meter, lv_color_hex(GREEN), 0);
+    lv_obj_set_style_radius(meter, 3, 0);
+    for (int i = 0; i < 3; ++i) {
+        int y = 178 + 29 * i;
+        lv_obj_t *name = label(y, 118, BODY, MUTED, fields[section == INTERNAL ? STORAGE : section][i]);
+        lv_obj_set_style_text_align(name, LV_TEXT_ALIGN_LEFT, 0);
+        lv_obj_set_x(name, -74);
+        values[i] = label(y, 146, EMPHASIS, WHITE, "");
+        lv_obj_set_style_text_align(values[i], LV_TEXT_ALIGN_RIGHT, 0);
+        lv_obj_set_x(values[i], 60);
+    }
+    menu_row(0, 278, 216, 37, 1, 1);
+    lv_obj_t *back = label(278, 79, SELECTED, AMBER, "Back");
+    lv_obj_set_style_pad_left(back, 26, 0);
+    lv_obj_clear_flag(back, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(back, icon, LV_EVENT_DRAW_POST, (void *)(intptr_t)BACK_ICON);
+    label(316, 180, SMALL, MUTED, "Vol + / −   Pages");
+    previous = (struct ticks){0};
+}
+
+static void update(lv_obj_t *object, const char *value) {
+    if (!*value) value = "--";
+    if (strcmp(lv_label_get_text(object), value)) lv_label_set_text(object, value);
+}
+
+/* Refresh values in place. Rebuilding the page on every sample would
+ * discard a touch in progress and repeatedly allocate the same labels. */
+static void refresh(enum section section) {
+    memset(&sample, 0, sizeof sample);
+    sample.percent = -1;
+    switch (section) {
         case POWER: battery(); break;
         case STORAGE: storage(CARD); break;
         case CARD_ID: card_id(); break;
         case INTERNAL: storage(USERDATA); break;
         case MEMORY: memory(); break;
         case SYSTEM: system_info(); break;
-        case PAGES: return 1;
+        case EXIT: return;
     }
-    screen_text(180, 284, 2, MUTED, "Vol page  Play exit");
-    return preview ? screen_preview() : screen_show(1);
+    const lv_font_t *font = lv_txt_get_width(sample.value, strlen(sample.value), large.font, 0,
+                                             LV_TEXT_FLAG_NONE) <= 263 ? large.font : fonts[TITLE].font;
+    if (lv_obj_get_style_text_font(primary, 0) != font) {
+        lv_obj_set_style_text_font(primary, font, 0);
+        lv_obj_set_height(primary, font->line_height);
+    }
+    update(primary, sample.value);
+    update(subtitle, sample.caption);
+    if (sample.percent > 0) {
+        int width = (240 * sample.percent + 50) / 100;
+        lv_obj_set_width(meter, width);
+        lv_obj_set_x(meter, (width - 240) / 2);
+        lv_obj_clear_flag(meter, LV_OBJ_FLAG_HIDDEN);
+    } else lv_obj_add_flag(meter, LV_OBJ_FLAG_HIDDEN);
+    for (int i = 0; i < 3; ++i) update(values[i], sample.reading[i]);
+    lv_refr_now(NULL);
 }
 
-static int64_t millis(void) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+static int navigate(void) {
+    int focus = 0, reading = 0;
+    uint32_t last = lv_tick_get(), sampled = last;
+    view_show(&home, focus);
+    platform_release();
+    while (platform_ready()) {
+        tick();
+        if (lv_tick_elaps(last) >= 120000) return 0;
+        enum key key = platform_poll();
+        int tap = view_tapped();
+        if (key == NAV_LOST) return 1;
+        if (tap == SWIPE_NEXT) key = NAV_NEXT;
+        if (tap == SWIPE_PREV) key = NAV_PREV;
+        if (tap >= 0 && tap < (reading ? 1 : home.count)) {
+            if (!reading) focus = tap;
+            key = NAV_SELECT;
+        }
+        if (key == NAV_SELECT || key == NAV_BACK) {
+            if (!reading && (key == NAV_BACK || focus == EXIT)) return 0;
+            reading = !reading;
+            if (reading) lv_obj_remove_event_cb(lv_scr_act(), diagnostic_icons);
+            else lv_obj_add_event_cb(lv_scr_act(), diagnostic_icons, LV_EVENT_DRAW_POST, NULL);
+            platform_release();
+        } else if (key == NAV_NEXT || key == NAV_PREV) {
+            int count = reading ? EXIT : home.count;
+            focus = (focus + (key == NAV_NEXT ? 1 : count - 1)) % count;
+        } else {
+            if (reading && lv_tick_elaps(sampled) >= (focus == MEMORY ? 1000u : 2000u)) {
+                refresh(focus);
+                sampled = lv_tick_get();
+            }
+            continue;
+        }
+        last = lv_tick_get();
+        if (reading) {
+            detail(focus);
+            refresh(focus);
+            sampled = last;
+        } else view_show(&home, focus);
+    }
+    return 1;
+}
+
+static int preview_section(int section) {
+    detail(section);
+    refresh(section);
+    const lv_color_t *pixel = preview_driver.user_data;
+    if (printf("P6\n360 360\n255\n") < 0) return 1;
+    for (int y = 0; y < 360; ++y) {
+        unsigned char row[360 * 3];
+        for (int x = 0; x < 360; ++x, ++pixel) {
+            row[3*x] = pixel->ch.red;
+            row[3*x+1] = pixel->ch.green;
+            row[3*x+2] = pixel->ch.blue;
+        }
+        if (fwrite(row, sizeof row, 1, stdout) != 1) return 1;
+    }
+    return fflush(stdout) != 0;
 }
 
 int main(int argc, char **argv) {
-    if (argc == 3 && !strcmp(argv[1], "--preview") && argv[2][0] >= '1' &&
-        argv[2][0] <= '0' + PAGES && !argv[2][1]) return render(argv[2][0] - '1', 1);
-    if (argc != 1) return 1;
-    struct pollfd input = { .fd = disc_hw_keys_open(), .events = POLLIN };
-    if (input.fd < 0) {
-        screen_clear();
-        screen_text(180, 170, 2, WARN, "Buttons unavailable");
-        screen_show(1);
-        sleep(3);
-        return 1;
-    }
-    int status = 0;
-    enum page page = POWER;
-    int64_t refresh = 0, quit = millis() + 120000;
-    for (;;) {
-        int64_t now = millis();
-        if (now >= quit) break;
-        if (now >= refresh) {
-            if (render(page, 0)) { status = 1; break; }
-            refresh = now + (page == MEMORY ? 1000 : 2000);
+    int preview = argc >= 2 && !strcmp(argv[1], "--preview");
+    if (argc != 1 && (!preview || argc > 3)) return 1;
+    if (argc == 3 && (argv[2][0] < '1' || argv[2][0] >= '1' + EXIT || argv[2][1])) return 1;
+    int status = 1;
+    if (!panel_open(preview)) {
+        large.name = FACE("750");
+        large.mem = nunito750;
+        large.mem_size = nunito750_end - nunito750;
+        large.weight = 38;
+        if (lv_ft_font_init(&large)) {
+            if (argc != 3) lv_obj_add_event_cb(lv_scr_act(), diagnostic_icons, LV_EVENT_DRAW_POST, NULL);
+            if (!preview) status = navigate();
+            else status = argc == 2 ? panel_preview(&home) : preview_section(argv[2][0] - '1');
         }
-        int rc = poll(&input, 1, (refresh < quit ? refresh : quit) - now);
-        if (!rc || (rc < 0 && errno == EINTR)) continue;
-        if (rc < 0 || !(input.revents & POLLIN)) { status = 1; break; }
-        unsigned code;
-        int value;
-        int event = disc_hw_keys_read(input.fd, &code, &value);
-        if (event == -EAGAIN) continue;
-        if (event != 1) { status = 1; break; }
-        /* The DISC also emits distinct long-press codes for the volume keys. */
-        if (value != 1 || code == 262 || code == 263) continue;
-        int key = disc_hw_key_from_code(code);
-        if (key == DISC_KEY_PLAY) break;
-        if (key != DISC_KEY_VOLUME_UP && key != DISC_KEY_VOLUME_DOWN) continue;
-        page = (page + (key == DISC_KEY_VOLUME_UP ? 1 : PAGES - 1)) % PAGES;
-        previous = (struct ticks){0};
-        refresh = 0;
-        quit = millis() + 120000;
     }
-    close(input.fd);
+    panel_close();
     return status;
 }

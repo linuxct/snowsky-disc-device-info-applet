@@ -3,13 +3,15 @@
 </p>
 <h1 align="center">Device Info</h1>
 
-Read-only diagnostics for SNOWSKY DISC firmware 2.73. Built with the [unofficial SDK](https://github.com/linuxct/snowsky-disc-sdk).
+Read-only diagnostics for SNOWSKY DISC firmware 2.73. Uses the same LVGL menus as [SDCR](https://github.com/linuxct/snowsky-disc-custom-recovery).
 
 [Download disc-device-info.zip](https://github.com/linuxct/snowsky-disc-device-info-applet/releases/latest/download/disc-device-info.zip), extract `disc-device-info` to the microSD card and open the folder in the DISC file browser to install. Leave the folder on the card. If you installed the former SDK example, remove its old launcher entry separately.
 
-**Volume + / −** moves forward or back, wrapping at either end. **Play** exits. Device Info returns to the player after two minutes without input. Opening an app stops playback.
+Use **VOL+ / VOL−** to move up or down. Hold to scroll. **PLAY** opens a reading or goes back to the menu. On a reading, use the volume buttons to switch pages. You can also tap a menu item or **Back**.
 
-![Six pages rendered under QEMU with sample readings](previews/pages.png)
+Choose **Exit** to return to the player, or wait two minutes without input. Opening an app stops playback.
+
+![Device Info menu and live readings under QEMU](previews/pages.png)
 
 | Page | Readings |
 | --- | --- |
@@ -24,7 +26,7 @@ Missing readings show `--`. CPU load needs a second sample. RAM usage excludes m
 
 ## Build
 
-On Linux, put the [Ingenic MIPS toolchain](https://github.com/ballaswag/k1-discovery/releases/download/1.0.0/mips-gcc720-glibc229.tar.gz) on `PATH` and run `make -j4`. Requires Make, Bash, curl, sha256sum and zip. The build downloads and checks the SDK files and firmware libraries. Only the executable, manifest and icon go into `disc-device-info.zip`.
+On Linux, put the [Ingenic MIPS toolchain](https://github.com/ballaswag/k1-discovery/releases/download/1.0.0/mips-gcc720-glibc229.tar.gz) on `PATH` and run `make -j4`. Requires Make, CMake, Git, Bash, curl, sha256sum, zip and Python with FontTools. The build fetches pinned UI sources, fonts and firmware libraries. The ZIP includes the applet and license notices.
 
 GitHub Actions builds on pushes to `main` and pull requests. A `vX.Y.Z` tag publishes the ZIP and SHA-256 checksum.
 
